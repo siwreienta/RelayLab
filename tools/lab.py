@@ -1,0 +1,115 @@
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def command(*args, capture=False, check=True):
+    result = subprocess.run(["docker", "compose", *args], cwd=ROOT, check=check,
+                            text=True, capture_output=capture)
+    return result
+
+
+def prepare():
+    if not shutil.which("docker"):
+        raise SystemExit("Docker with Compose v2 is required. Start Docker Desktop, then rerun this command.")
+    command("version")
+    if not (ROOT / "relaylab.pyz").exists() and not (ROOT / "dist/relaylab.pyz").exists():
+        subprocess.run([sys.executable, "tools/build.py"], cwd=ROOT, check=True)
+    secret_dir = ROOT / ".secrets"
+    secret_dir.mkdir(exist_ok=True, mode=0o700)
+    password_file = secret_dir / "turn_password.txt"
+    if not password_file.exists():
+        password_file.write_text(secrets.token_hex(24) + "\n")
+        password_file.chmod(0o600)
+    password = password_file.read_text().strip()
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", password):
+        raise SystemExit("Invalid local secret format")
+    runtime = ROOT / ".runtime"
+    runtime.mkdir(exist_ok=True, mode=0o700)
+    config = runtime / "turnserver.conf"
+    config.write_text((ROOT / "docker/turnserver.conf").read_text() + f"\nuser=relaylab:{password}\n")
+
+    config.chmod(0o644)
+    reports = ROOT / "reports"
+    reports.mkdir(exist_ok=True)
+    command("build", "cli")
+    command("up", "-d", "coturn")
+
+    for _ in range(20):
+        container = command("ps", "--all", "--quiet", "coturn", capture=True).stdout.strip()
+        if container:
+            state = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}}", container],
+                                   text=True, capture_output=True, check=True).stdout.strip()
+            if state != "true":
+                logs()
+                raise RuntimeError("coturn exited during startup; see reports/coturn.log")
+        log_text = command("logs", "--no-color", "coturn", capture=True).stdout
+        if "Total General servers" in log_text or "Total auth threads" in log_text:
+            break
+        time.sleep(.5)
+    info = subprocess.run(["docker", "image", "inspect", "coturn/coturn:4.6.3",
+                           "--format", "{{json .RepoDigests}}"], text=True, capture_output=True, check=True)
+    (reports / "coturn-image.json").write_text(info.stdout)
+
+
+def check_report(path, profile):
+    r = json.loads(path.read_text())
+    assert r["client_sent_datagrams"] <= 1000 and r["operation_datagrams"] <= 900
+    assert r["cleanup_datagrams"] <= 100 and r["cleanup_elapsed_s"] <= 10.1
+    assert r["observation_s"] <= 110.1
+    times = [d["t_s"] for d in r["datagrams"]]
+    assert all(b - a >= .2 - 1e-5 for a, b in zip(times, times[1:]))
+    assert r["status"] == "passed" and r["allocated_total"] == r["deleted_confirmed"] == 2
+    assert r["cleanup_unconfirmed"] == 0
+    assert len({a["source_port"] for a in r["allocations"]}) == 2
+    assert len({tuple(a["relay"]) for a in r["allocations"]}) == 2
+    assert all(a["relay"][0] == "172.30.0.2" for a in r["allocations"])
+
+
+def profile(name, output=None):
+    filename = output or f"{name}.json"
+    result = command("run", "--rm", "cli", "--profile", "allocate", "--output", "/reports/" + filename,
+                     capture=True, check=False)
+    (ROOT / "reports" / filename.replace(".json", ".log")).write_text(result.stdout + result.stderr)
+    print(result.stdout, end="")
+    if result.returncode != 0:
+        raise RuntimeError(f"CLI failed ({result.returncode}); see reports/{filename.replace('.json', '.log')}")
+    check_report(ROOT / "reports" / filename, name)
+
+
+def logs():
+    result = command("logs", "--no-color", "coturn", capture=True, check=False)
+    (ROOT / "reports/coturn.log").write_text(result.stdout + result.stderr)
+
+
+def main():
+    p = argparse.ArgumentParser(description='One-command isolated Docker launcher for source checkout AND release ZIP.')
+    p.add_argument("action", choices=["up", "smoke", "down", "logs"])
+    args = p.parse_args()
+    if args.action == "down":
+        command("down", "--remove-orphans")
+        return
+    if args.action == "logs":
+        logs()
+        return
+    prepare()
+    if args.action == "up":
+        return
+    try:
+        profile(args.action)
+    finally:
+        logs()
+
+
+if __name__ == "__main__":
+    main()

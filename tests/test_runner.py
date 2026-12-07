@@ -5,18 +5,18 @@ from relaylab.client import Client
 from relaylab.codec import message, decode, key_for, stun
 from relaylab.runner import run
 from relaylab.safety import Gate
-from test_safety import FakeTime
+from test_safety_payload import FakeTime
 
 SERVER = ("172.30.0.2", 3478)
 PASSWORD = "1234567890abcdef"
 
 
 class SimulatedLab:
-    def __init__(self, no_delete=False):
+    def __init__(self, mutate=False, omit_permission=False, no_delete=False):
         self.clients = {}
         self.next_port = 49160
         self.key = key_for("relaylab", "relaylab.local", PASSWORD)
-        self.no_delete = no_delete
+        self.mutate, self.omit_permission, self.no_delete = mutate, omit_permission, no_delete
         self.destinations = []
 
     def factory(self, *args):
@@ -44,6 +44,9 @@ class SimulatedLab:
                         lab.clients[relay] = self
                         attrs = {"XOR-MAPPED-ADDRESS": self.local, "XOR-RELAYED-ADDRESS": relay, "LIFETIME": 120}
                         key = lab.key
+                elif req.message_method == stun.Method.CREATE_PERMISSION:
+                    self.sim_permission = None if lab.omit_permission else req.attributes["XOR-PEER-ADDRESS"]
+                    key = lab.key
                 elif req.message_method == stun.Method.REFRESH:
                     lifetime = req.attributes["LIFETIME"]
                     if lifetime == 0 and lab.no_delete:
@@ -51,37 +54,64 @@ class SimulatedLab:
                     attrs, key = {"LIFETIME": lifetime}, lab.key
                     if lifetime == 0:
                         lab.clients.pop(self.relay, None)
+                elif req.message_method == stun.Method.SEND:
+                    peer = req.attributes["XOR-PEER-ADDRESS"]
+                    target = lab.clients.get(peer)
+                    if target is None or self.sim_permission != peer or target.sim_permission != self.relay:
+                        return
+                    data = req.attributes["DATA"]
+                    if lab.mutate and self.name == "B":
+                        data = data[:-1] + bytes([data[-1] ^ 1])
+                    indication = message(stun.Method.DATA, stun.Class.INDICATION,
+                                         {"XOR-PEER-ADDRESS": self.relay, "DATA": data})
+                    asyncio.get_running_loop().call_soon(target.datagram_received, bytes(indication), SERVER)
+                    return
                 response = message(req.message_method, cls, attrs, key, req.transaction_id)
                 asyncio.get_running_loop().call_soon(self.datagram_received, bytes(response), SERVER)
         return SimClient(*args)
 
 
-def config():
-    return SimpleNamespace(profile="allocate", rate=5, work_seconds=60, commit="unversioned")
+def config(profile="echo"):
+    return SimpleNamespace(profile=profile, rate=5, work_seconds=60, payload_size=256,
+                           echo_timeout=.01, commit="unversioned")
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
-    async def simulate(self, **kwargs):
+    async def simulate(self, profile="echo", **kwargs):
         clock = FakeTime()
         gate = Gate(clock=clock.clock, sleep=clock.sleep)
         lab = SimulatedLab(**kwargs)
-        result = await run(config(), SERVER, "relaylab", PASSWORD, gate, lab.factory)
+        result = await run(config(profile), SERVER, "relaylab", PASSWORD, gate, lab.factory)
         return result, lab
 
-    async def test_two_allocations_distinct_ports_and_confirmed_delete(self):
+    async def test_single_cycle_five_echo_and_confirmed_delete(self):
         report, lab = await self.simulate()
         self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["echo_verified"], 5)
         self.assertEqual(report["allocated_total"], 2)
         self.assertEqual(report["deleted_confirmed"], 2)
         self.assertEqual(report["cleanup_unconfirmed"], 0)
         self.assertEqual(len(set(a["source_port"] for a in report["allocations"])), 2)
         self.assertEqual(len(set(tuple(a["relay"]) for a in report["allocations"])), 2)
+        self.assertTrue(all(a["refreshes"] == 0 for a in report["allocations"]))
         self.assertTrue(all(d == SERVER for d in lab.destinations))
         self.assertEqual(lab.clients, {})
-        self.assertFalse(any(t["method"] in ("CREATE_PERMISSION", "SEND") for t in report["transactions"]))
 
-    async def test_cleanup_without_ack_is_reported_as_failure(self):
-        report, _ = await self.simulate(no_delete=True)
+
+    async def test_modified_echo_reports_mismatch(self):
+        report, _ = await self.simulate(mutate=True)
+        self.assertEqual(report["echo_mismatch"], 5)
+        self.assertEqual(report["echo_verified"], 0)
         self.assertEqual(report["status"], "failed")
+
+    async def test_absent_permission_times_out(self):
+        report, _ = await self.simulate(omit_permission=True)
+        self.assertEqual(report["echo_timeout"], 5)
+        self.assertEqual(report["deleted_confirmed"], 2)
+
+    async def test_unconfirmed_cleanup_is_not_success(self):
+        report, _ = await self.simulate(no_delete=True)
+        self.assertEqual(report["cycles_started"], 1)
         self.assertEqual(report["cleanup_unconfirmed"], 2)
-        self.assertEqual(report["deleted_confirmed"], 0)
+        self.assertEqual(report["stop_reason"], "cleanup_unconfirmed")
+

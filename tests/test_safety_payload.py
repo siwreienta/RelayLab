@@ -2,6 +2,8 @@ import asyncio
 import unittest
 from unittest.mock import patch
 from relaylab.safety import Gate, Stopped, check_target, check_relay
+from relaylab.payload import EchoBook, make_payload, identity
+from relaylab.runner import percentile
 
 
 class FakeTime:
@@ -95,3 +97,49 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         for addr in [("127.0.0.1", 49160), ("172.30.0.2", 3478), ("8.8.8.8", 49160)]:
             with self.assertRaises(ValueError):
                 check_relay(addr)
+
+
+class PayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.p = make_payload(bytes(16), 1, 2, 256)
+        self.book = EchoBook()
+        self.ident = self.book.sent(self.p, 1)
+
+    def test_random_body_and_length(self):
+        q = make_payload(bytes(16), 1, 2, 256)
+        self.assertEqual(len(q), 256)
+        self.assertNotEqual(q, self.p)
+        for size in (63, 513):
+            with self.assertRaises(ValueError):
+                make_payload(bytes(16), 0, 0, size)
+
+    def test_exact_echo_latency_and_duplicate(self):
+        self.book.receive(self.p, 1.01)
+        self.book.receive(self.p, 1.02)
+        self.assertEqual(self.book.records[self.ident]["status"], "verified")
+        self.assertAlmostEqual(self.book.records[self.ident]["latency_ms"], 10)
+        self.assertEqual(self.book.duplicate, 1)
+
+    def test_body_mismatch(self):
+        self.book.receive(self.p[:-1] + bytes([self.p[-1] ^ 1]), 1.1)
+        self.assertEqual(self.book.records[self.ident]["status"], "mismatch")
+
+    def test_foreign_cycle_id_and_request_id(self):
+        self.book.receive(make_payload(bytes(16), 2, 2, 256), 1.1)
+        self.book.receive(make_payload(bytes(16), 1, 2, 256), 1.2)
+        self.assertEqual(self.book.foreign, 2)
+        self.assertEqual(self.book.records[self.ident]["status"], "pending")
+
+    def test_timeout_and_late_dont_increase_success(self):
+        self.book.finish(self.ident, "timeout")
+        self.book.receive(self.p, 2)
+        self.assertEqual(self.book.late, 1)
+        self.assertEqual(self.book.records[self.ident]["status"], "timeout")
+
+    def test_payload_not_exported(self):
+        self.assertNotIn("payload", self.book.export()[0])
+
+    def test_nearest_rank_given_d3(self):
+        self.assertEqual(percentile(list(range(1, 21)), .5), 10)
+        self.assertEqual(percentile(list(range(1, 21)), .95), 19)
+        self.assertIsNone(percentile([], .95))

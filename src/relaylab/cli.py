@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import csv
 import json
 import os
 import re
@@ -14,9 +15,11 @@ def parser():
     p = argparse.ArgumentParser(description="RelayLab: two TURN/UDP clients in one process, isolated Docker only")
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--server", default="172.30.0.2", help="pinned coturn service/IP inside supplied Compose network")
-    p.add_argument("--profile", choices=["allocate"], default="allocate")
+    p.add_argument("--profile", choices=["echo"], default="echo")
     p.add_argument("--rate", type=float, default=5, help="global outgoing datagrams/s, 0 < rate <= 20, no bursts")
+    p.add_argument("--payload-size", type=int, default=256, help="64..512 payload bytes, includes lab header")
     p.add_argument("--work-seconds", type=float, default=60, help="new work deadline, <=60 s")
+    p.add_argument("--echo-timeout", type=float, default=2, help="echo deadline, 0 < timeout <= 5 s")
     p.add_argument("--output", type=Path, default=Path("report.json"))
     p.add_argument("--commit", default=os.environ.get("RELAYLAB_COMMIT", "unversioned"))
     p.add_argument("--dry-run", action="store_true", help="validate config and target; send zero UDP packets")
@@ -24,6 +27,8 @@ def parser():
 
 
 def validate(args):
+    if not 64 <= args.payload_size <= 512 or not 0 < args.echo_timeout <= 5:
+        raise ValueError("payload/echo timeout outside allowed bounds")
     if args.commit != "unversioned" and not re.fullmatch(r"[0-9a-f]{7,40}", args.commit):
         raise ValueError("commit must be a Git SHA")
     Gate(args.rate, args.work_seconds)
@@ -53,6 +58,11 @@ def write_report(report, path):
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     temp.replace(path)
+    fields = ["cycle", "sequence", "id", "sha256", "bytes", "status", "sent_at", "latency_ms"]
+    with path.with_suffix(".csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(report["echo_records"])
 
 
 def main(argv=None):
@@ -62,7 +72,8 @@ def main(argv=None):
         server = validate(args)
         if args.dry_run:
             print(json.dumps({"dry_run": True, "udp_sent": 0, "server": server,
-                              "clients": 2, "profile": args.profile, "rate": args.rate}))
+                              "clients": 2, "profile": args.profile, "rate": args.rate,
+                              "payload_size": args.payload_size}))
             return
         username = os.environ.get("TURN_USERNAME", "relaylab")
         password_file = os.environ.get("TURN_PASSWORD_FILE")
@@ -71,8 +82,9 @@ def main(argv=None):
             raise ValueError("set ASCII TURN_USERNAME and TURN_PASSWORD_FILE or TURN_PASSWORD (16..128 characters)")
         report = asyncio.run(execute(args, server, username, password))
         write_report(report, args.output)
-        print(f"{report['status']}: allocations={report['allocated_total']}, "
-              f"deleted={report['deleted_confirmed']}, cleanup_unconfirmed={report['cleanup_unconfirmed']}, "
+        print(f"{report['status']}: cycles={report['cycles_success']}/{report['cycles_started']}, "
+              f"echo={report['echo_verified']}/{report['echo_sent']}, "
+              f"cleanup_unconfirmed={report['cleanup_unconfirmed']}, "
               f"UDP={report['client_sent_datagrams']}, report={args.output}")
         if report["status"] != "passed":
             raise SystemExit(130 if report["status"] == "stopped" else 1)

@@ -16,8 +16,9 @@ class Client(asyncio.DatagramProtocol):
         self.name, self.server, self.gate = name, server, gate
         self.username, self.password, self.realm = username, password, realm
         self.events, self.used_ports = events, used_ports
-        self.key = self.nonce = self.transport = self.local = self.relay = None
+        self.key = self.nonce = self.transport = self.local = self.peer = self.relay = None
         self.pending = {}
+        self.incoming = asyncio.Queue(maxsize=256)
         self.invalid = self.foreign = self.late = 0
         self.attempted = self.allocated = self.deleted = False
         self.lifetime = None
@@ -62,6 +63,16 @@ class Client(asyncio.DatagramProtocol):
 
                 if not challenge or "MESSAGE-INTEGRITY" in msg.attributes:
                     msg = decode(data, pending[1])
+            if msg.message_class == stun.Class.INDICATION and msg.message_method == stun.Method.DATA:
+                if self.peer is None or msg.attributes.get("XOR-PEER-ADDRESS") != self.peer:
+                    self.foreign += 1
+                    return
+                payload = msg.attributes.get("DATA")
+                if not isinstance(payload, bytes) or len(payload) > 512:
+                    self.invalid += 1
+                    return
+                self.incoming.put_nowait((payload, self.gate.clock()))
+                return
             if pending is None:
                 self.late += 1
                 return
@@ -171,7 +182,20 @@ class Client(asyncio.DatagramProtocol):
             raise ValueError("missing/invalid server lifetime")
         self.lifetime, self.lifetime_at = lifetime, self.gate.clock()
 
+    async def permission(self, peer):
+        check_relay(peer)
+        if peer == self.relay:
+            raise ValueError("own relay is not a peer")
+        await self.request(stun.Method.CREATE_PERMISSION, {"XOR-PEER-ADDRESS": peer})
+        self.peer = peer
 
+    async def send_payload(self, data, phase="operation"):
+        if self.peer is None:
+            raise ValueError("peer permission not configured")
+
+        msg = message(stun.Method.SEND, stun.Class.INDICATION,
+                      {"XOR-PEER-ADDRESS": self.peer, "DATA": data})
+        return await self.gate.send(self.transport, bytes(msg), self.server, phase)
 
 
     async def delete(self):

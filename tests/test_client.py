@@ -3,7 +3,9 @@ import unittest
 from relaylab.client import Client, TurnError
 from relaylab.codec import decode, message, stun, key_for
 from relaylab.safety import Gate
-from test_safety import FakeTime
+from relaylab.payload import make_payload
+from relaylab.runner import respond
+from test_safety_payload import FakeTime
 
 SERVER = ("172.30.0.2", 3478)
 PASSWORD = "1234567890abcdef"
@@ -110,6 +112,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.client.datagram_received(signed, SERVER)
         self.assertTrue(future.done())
 
+    async def test_data_wrong_peer_rejected(self):
+        self.client.peer = ("172.30.0.2", 49161)
+        raw = bytes(message(stun.Method.DATA, stun.Class.INDICATION,
+                            {"XOR-PEER-ADDRESS": ("172.30.0.2", 49162), "DATA": b"x"}))
+        self.client.datagram_received(raw, SERVER)
+        self.assertTrue(self.client.incoming.empty())
 
     async def test_redirect_rejected(self):
         self.client.transport = MockTransport(self.client, lambda req: reply(
@@ -117,3 +125,17 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.client.binding()
 
+    async def test_only_b_echoes_once(self):
+        self.client.peer = ("172.30.0.2", 49161)
+        self.client.transport = MockTransport(self.client, lambda req: None)
+        data = make_payload(bytes(16), 0, 0, 256)
+        diag = {"foreign_payload": 0, "request_duplicate": 0}
+        task = asyncio.create_task(respond(self.client, bytes(16), 0, 5, self.gate, diag))
+        await self.client.incoming.put((data, 0))
+        await self.client.incoming.put((data, 0))
+        await asyncio.sleep(.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(len(self.client.transport.sent), 1)
+        self.assertEqual(self.client.transport.sent[0].attributes["DATA"], data)
+        self.assertEqual(diag["request_duplicate"], 1)

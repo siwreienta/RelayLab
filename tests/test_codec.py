@@ -60,6 +60,10 @@ class CodecTests(unittest.TestCase):
             else:
                 self.assertEqual(decode(raw).attributes["USERNAME"], "abc")
 
+    def test_data_indication(self):
+        raw = bytes(message(stun.Method.DATA, stun.Class.INDICATION,
+                            {"XOR-PEER-ADDRESS": ("172.30.0.2", 49161), "DATA": b"\x00abc"}))
+        self.assertEqual(decode(raw).attributes["DATA"], b"\x00abc")
 
     def test_duplicate_attribute_rejected(self):
         raw = stun.set_body_length(self.raw, 16) + self.raw[20:]

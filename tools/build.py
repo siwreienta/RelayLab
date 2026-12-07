@@ -46,12 +46,12 @@ def build(run_tests=True):
             os.utime(path, (1735689600, 1735689600))
         pyz = dist / "relaylab.pyz"
         zipapp.create_archive(stage, pyz, interpreter="/usr/bin/env python3", compressed=True)
-    release = dist / "RelayLab-0.1.0.zip"
+    release = dist / "RelayLab-0.2.0.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as out:
         files = {"relaylab.pyz": pyz, "README.md": ROOT / "README.md", "LICENSE": ROOT / "LICENSE",
                  "compose.yaml": ROOT / "compose.yaml", "Dockerfile": ROOT / "Dockerfile",
                  "docker/turnserver.conf": ROOT / "docker/turnserver.conf", "tools/lab.py": ROOT / "tools/lab.py",
-                 ".dockerignore": ROOT / ".dockerignore"}
+                 "tools/real_checks.py": ROOT / "tools/real_checks.py", ".dockerignore": ROOT / ".dockerignore"}
         for name, path in sorted(files.items()):
             info = zipfile.ZipInfo(name, date_time=(2025, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED

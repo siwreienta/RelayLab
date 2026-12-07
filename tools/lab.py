@@ -74,11 +74,13 @@ def check_report(path, profile):
     assert len({a["source_port"] for a in r["allocations"]}) == 2
     assert len({tuple(a["relay"]) for a in r["allocations"]}) == 2
     assert all(a["relay"][0] == "172.30.0.2" for a in r["allocations"])
+    assert r["cycles_success"] == 1 and r["echo_sent"] == r["echo_verified"] == 5
+    assert r["echo_timeout"] == r["echo_mismatch"] == 0
 
 
 def profile(name, output=None):
     filename = output or f"{name}.json"
-    result = command("run", "--rm", "cli", "--profile", "allocate", "--output", "/reports/" + filename,
+    result = command("run", "--rm", "cli", "--profile", "echo", "--output", "/reports/" + filename,
                      capture=True, check=False)
     (ROOT / "reports" / filename.replace(".json", ".log")).write_text(result.stdout + result.stderr)
     print(result.stdout, end="")
@@ -94,7 +96,7 @@ def logs():
 
 def main():
     p = argparse.ArgumentParser(description='One-command isolated Docker launcher for source checkout AND release ZIP.')
-    p.add_argument("action", choices=["up", "smoke", "down", "logs"])
+    p.add_argument("action", choices=["up", "smoke", "negative", "down", "logs"])
     args = p.parse_args()
     if args.action == "down":
         command("down", "--remove-orphans")
@@ -106,7 +108,10 @@ def main():
     if args.action == "up":
         return
     try:
-        profile(args.action)
+        if args.action == "negative":
+            command("run", "--rm", "--entrypoint", "python", "cli", "/app/real_checks.py")
+        else:
+            profile(args.action)
     finally:
         logs()
 

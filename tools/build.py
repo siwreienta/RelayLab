@@ -46,7 +46,7 @@ def build(run_tests=True):
             os.utime(path, (1735689600, 1735689600))
         pyz = dist / "relaylab.pyz"
         zipapp.create_archive(stage, pyz, interpreter="/usr/bin/env python3", compressed=True)
-    release = dist / "RelayLab-0.2.0.zip"
+    release = dist / "RelayLab-1.0.0.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as out:
         files = {"relaylab.pyz": pyz, "README.md": ROOT / "README.md", "LICENSE": ROOT / "LICENSE",
                  "compose.yaml": ROOT / "compose.yaml", "Dockerfile": ROOT / "Dockerfile",

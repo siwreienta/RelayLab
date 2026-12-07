@@ -197,6 +197,10 @@ class Client(asyncio.DatagramProtocol):
                       {"XOR-PEER-ADDRESS": self.peer, "DATA": data})
         return await self.gate.send(self.transport, bytes(msg), self.server, phase)
 
+    async def refresh(self):
+        response = await self.request(stun.Method.REFRESH, {"LIFETIME": 120})
+        self.set_lifetime(response)
+        self.refreshes += 1
 
     async def delete(self):
         if not self.attempted:

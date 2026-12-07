@@ -67,82 +67,93 @@ async def run(config, server, username, password, gate=None, client_factory=Clie
     book, events, cycles, allocations = EchoBook(), [], [], []
     diagnostics = {"foreign_payload": 0, "request_duplicate": 0}
     used_ports = set()
-    cycles_count, count = 1, 5
-    for cycle in range(cycles_count):
-        if not gate.work_allowed():
-            gate.cancel(gate.reason or "deadline")
-            break
-        record = {"cycle": cycle, "status": "running", "error": None,
-                  "setup_ms": None, "cleanup_ms": None}
-        cycles.append(record)
-        pair = [client_factory(name, server, gate, username, password, "relaylab.local", events, used_ports)
-                for name in ("A", "B")]
-        a, b = pair
-        responder = None
-        setup_start = gate.clock()
-        try:
-            await a.open()
-            await b.open()
-            if a.local[1] == b.local[1]:
-                raise ValueError("client source ports must differ")
-            await a.binding()
-            await b.binding()
-            await a.allocate()
-            await b.allocate()
-            if a.relay == b.relay:
-                raise ValueError("relay transport addresses must differ")
-            await a.permission(b.relay)
-            await b.permission(a.relay)
-            record["setup_ms"] = (gate.clock() - setup_start) * 1000
-            responder = asyncio.create_task(respond(b, run_id, cycle, count, gate, diagnostics))
-            for seq in range(count):
-                if not gate.work_allowed():
-                    raise Stopped(gate.reason or "deadline")
-                payload = make_payload(run_id, cycle, seq, config.payload_size)
+    cycles_count, count = {"smoke": (2, 3), "stable": (1, 50),
+                           "churn": (10, 5), "stop": (10, 5)}[config.profile]
+    timer = None
+    if config.profile == "stop":
+        timer = asyncio.get_running_loop().call_later(config.cancel_after, gate.cancel, "controlled_stop")
+    try:
+        for cycle in range(cycles_count):
+            if not gate.work_allowed():
+                gate.cancel(gate.reason or "deadline")
+                break
+            record = {"cycle": cycle, "status": "running", "error": None,
+                      "setup_ms": None, "cleanup_ms": None}
+            cycles.append(record)
+            pair = [client_factory(name, server, gate, username, password, "relaylab.local", events, used_ports)
+                    for name in ("A", "B")]
+            a, b = pair
+            responder = None
+            setup_start = gate.clock()
+            try:
+                await a.open()
+                await b.open()
+                if a.local[1] == b.local[1]:
+                    raise ValueError("client source ports must differ")
+                await a.binding()
+                await b.binding()
+                await a.allocate()
+                await b.allocate()
+                if a.relay == b.relay:
+                    raise ValueError("relay transport addresses must differ")
+                await a.permission(b.relay)
+                await b.permission(a.relay)
+                record["setup_ms"] = (gate.clock() - setup_start) * 1000
+                responder = asyncio.create_task(respond(b, run_id, cycle, count, gate, diagnostics))
+                for seq in range(count):
+                    if not gate.work_allowed():
+                        raise Stopped(gate.reason or "deadline")
+                    if seq == count // 2:
+                        await a.refresh()
+                        await b.refresh()
+                    payload = make_payload(run_id, cycle, seq, config.payload_size)
 
-                sent = await a.send_payload(payload)
-                ident = book.sent(payload, sent)
-                await wait_echo(a, book, ident, config.echo_timeout, gate)
-                if responder.done():
-                    responder.result()
+                    sent = await a.send_payload(payload)
+                    ident = book.sent(payload, sent)
+                    await wait_echo(a, book, ident, config.echo_timeout, gate)
+                    if responder.done():
+                        responder.result()
 
-            while not a.incoming.empty():
-                payload, when = a.incoming.get_nowait()
-                book.receive(payload, when)
-            current = [r for r in book.records.values() if r["cycle"] == cycle]
-            record["status"] = "success" if len(current) == count and all(
-                r["status"] == "verified" for r in current) else "failed"
-        except Stopped as exc:
-            gate.cancel(str(exc))
-            record.update(status="cancelled", error=type(exc).__name__)
-        except (TimeoutError, TurnError, ValueError, OSError) as exc:
-            record.update(status="failed", error=str(exc) if isinstance(exc, TurnError) else type(exc).__name__)
-        finally:
-            if responder:
-                responder.cancel()
-                await asyncio.gather(responder, return_exceptions=True)
-            cleanup_start = gate.clock()
-            cleanup_left = min(gate.cleanup_s - gate.cleanup_spent,
-                               gate.started + gate.work_s + gate.drain_s + gate.cleanup_s - gate.clock())
-            if cleanup_left > 0:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*(c.delete() for c in pair)), cleanup_left)
-                except (TimeoutError, OSError):
-                    pass
-            for c in pair:
-                if c.attempted and not c.deleted:
-                    c.cleanup_status = "cleanup_unconfirmed"
-            gate.cleanup_spent += gate.clock() - cleanup_start
-            record["cleanup_ms"] = (gate.clock() - cleanup_start) * 1000
-            snapshots = [dict(c.report(), cycle=cycle) for c in pair]
-            allocations.extend(snapshots)
-            for c in pair:
-                c.close()
-            if any(c.attempted and not c.deleted for c in pair):
-                record["status"] = "cancelled" if record["status"] == "cancelled" else "failed"
-                gate.cancel("cleanup_unconfirmed")
-        if gate.stop.is_set():
-            break
+                while not a.incoming.empty():
+                    payload, when = a.incoming.get_nowait()
+                    book.receive(payload, when)
+                current = [r for r in book.records.values() if r["cycle"] == cycle]
+                record["status"] = "success" if len(current) == count and all(
+                    r["status"] == "verified" for r in current) else "failed"
+            except Stopped as exc:
+                gate.cancel(str(exc))
+                record.update(status="cancelled", error=type(exc).__name__)
+            except (TimeoutError, TurnError, ValueError, OSError) as exc:
+                record.update(status="failed", error=str(exc) if isinstance(exc, TurnError) else type(exc).__name__)
+            finally:
+                if responder:
+                    responder.cancel()
+                    await asyncio.gather(responder, return_exceptions=True)
+                cleanup_start = gate.clock()
+                cleanup_left = min(gate.cleanup_s - gate.cleanup_spent,
+                                   gate.started + gate.work_s + gate.drain_s + gate.cleanup_s - gate.clock())
+                if cleanup_left > 0:
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*(c.delete() for c in pair)), cleanup_left)
+                    except (TimeoutError, OSError):
+                        pass
+                for c in pair:
+                    if c.attempted and not c.deleted:
+                        c.cleanup_status = "cleanup_unconfirmed"
+                gate.cleanup_spent += gate.clock() - cleanup_start
+                record["cleanup_ms"] = (gate.clock() - cleanup_start) * 1000
+                snapshots = [dict(c.report(), cycle=cycle) for c in pair]
+                allocations.extend(snapshots)
+                for c in pair:
+                    c.close()
+                if any(c.attempted and not c.deleted for c in pair):
+                    record["status"] = "cancelled" if record["status"] == "cancelled" else "failed"
+                    gate.cancel("cleanup_unconfirmed")
+            if gate.stop.is_set():
+                break
+    finally:
+        if timer:
+            timer.cancel()
     elapsed = gate.clock() - gate.started
     for ident in book.records:
         book.finish(ident, "cancelled")

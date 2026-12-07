@@ -71,47 +71,63 @@ class SimulatedLab:
         return SimClient(*args)
 
 
-def config(profile="echo"):
+def config(profile="smoke"):
     return SimpleNamespace(profile=profile, rate=5, work_seconds=60, payload_size=256,
-                           echo_timeout=.01, commit="unversioned")
+                           echo_timeout=.01, cancel_after=.01, commit="unversioned")
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
-    async def simulate(self, profile="echo", **kwargs):
+    async def simulate(self, profile="smoke", **kwargs):
         clock = FakeTime()
         gate = Gate(clock=clock.clock, sleep=clock.sleep)
         lab = SimulatedLab(**kwargs)
         result = await run(config(profile), SERVER, "relaylab", PASSWORD, gate, lab.factory)
         return result, lab
 
-    async def test_single_cycle_five_echo_and_confirmed_delete(self):
+    async def test_complete_smoke_two_sockets_relays_refresh_delete(self):
         report, lab = await self.simulate()
         self.assertEqual(report["status"], "passed")
-        self.assertEqual(report["echo_verified"], 5)
-        self.assertEqual(report["allocated_total"], 2)
-        self.assertEqual(report["deleted_confirmed"], 2)
+        self.assertEqual(report["echo_verified"], 6)
+        self.assertEqual(report["allocated_total"], 4)
+        self.assertEqual(report["deleted_confirmed"], 4)
         self.assertEqual(report["cleanup_unconfirmed"], 0)
-        self.assertEqual(len(set(a["source_port"] for a in report["allocations"])), 2)
-        self.assertEqual(len(set(tuple(a["relay"]) for a in report["allocations"])), 2)
-        self.assertTrue(all(a["refreshes"] == 0 for a in report["allocations"]))
+        self.assertEqual(len(set(a["source_port"] for a in report["allocations"])), 4)
+        self.assertEqual(len(set(tuple(a["relay"]) for a in report["allocations"])), 4)
+        self.assertTrue(all(a["refreshes"] == 1 for a in report["allocations"]))
         self.assertTrue(all(d == SERVER for d in lab.destinations))
         self.assertEqual(lab.clients, {})
 
+    async def test_ten_churn_cycles_and_balance(self):
+        report, _ = await self.simulate("churn")
+        self.assertEqual(report["cycles_success"], 10)
+        self.assertEqual(report["echo_sent"], 50)
+        self.assertEqual(report["echo_verified"], 50)
+        self.assertEqual(report["allocated_total"], 20)
+        self.assertEqual(report["deleted_confirmed"], 20)
+        self.assertLess(report["observation_s"], 60)
+        self.assertLessEqual(report["cleanup_elapsed_s"], 10)
+        self.assertEqual(report["active_peak"], 2)
 
     async def test_modified_echo_reports_mismatch(self):
         report, _ = await self.simulate(mutate=True)
-        self.assertEqual(report["echo_mismatch"], 5)
+        self.assertEqual(report["echo_mismatch"], 6)
         self.assertEqual(report["echo_verified"], 0)
         self.assertEqual(report["status"], "failed")
 
     async def test_absent_permission_times_out(self):
         report, _ = await self.simulate(omit_permission=True)
-        self.assertEqual(report["echo_timeout"], 5)
-        self.assertEqual(report["deleted_confirmed"], 2)
+        self.assertEqual(report["echo_timeout"], 6)
+        self.assertEqual(report["deleted_confirmed"], 4)
 
-    async def test_unconfirmed_cleanup_is_not_success(self):
+    async def test_unconfirmed_cleanup_blocks_next_cycle(self):
         report, _ = await self.simulate(no_delete=True)
         self.assertEqual(report["cycles_started"], 1)
         self.assertEqual(report["cleanup_unconfirmed"], 2)
         self.assertEqual(report["stop_reason"], "cleanup_unconfirmed")
 
+    async def test_controlled_stop_has_cancelled_echo_and_cleanup(self):
+        report, _ = await self.simulate("stop", omit_permission=True)
+        self.assertEqual(report["status"], "stopped")
+        self.assertEqual(report["stop_reason"], "controlled_stop")
+        self.assertEqual(report["cleanup_unconfirmed"], 0)
+        self.assertEqual(report["echo_cancelled"], 1)

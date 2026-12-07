@@ -40,6 +40,8 @@ async def main():
         echo, _ = await asyncio.wait_for(a.incoming.get(), 2)
         assert echo == payload
         result["with_permission"] = True
+        await a.refresh()
+        await b.refresh()
     finally:
         try:
             await asyncio.wait_for(asyncio.gather(*(c.delete() for c in pair)), 10)
@@ -49,7 +51,7 @@ async def main():
                 client.close()
             Path("/reports/negative.json").write_text(json.dumps(result, indent=2))
     assert all(c.deleted for c in pair), "cleanup unconfirmed"
-    print("real coturn: permission negative, bidirectional data and cleanup passed")
+    print("real coturn: permission negative, bidirectional data, Refresh and cleanup passed")
 
 
 asyncio.run(main())

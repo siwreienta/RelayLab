@@ -64,27 +64,35 @@ def prepare():
 
 def check_report(path, profile):
     r = json.loads(path.read_text())
+    assert r["echo_sent"] == sum(r["echo_" + k] for k in ("verified", "timeout", "mismatch", "cancelled"))
     assert r["client_sent_datagrams"] <= 1000 and r["operation_datagrams"] <= 900
-    assert r["cleanup_datagrams"] <= 100 and r["cleanup_elapsed_s"] <= 10.1
-    assert r["observation_s"] <= 110.1
+    assert r["cleanup_datagrams"] <= 100 and r["active_peak"] <= 5
+    assert r["cleanup_elapsed_s"] <= 10.1 and r["observation_s"] <= 110.1
     times = [d["t_s"] for d in r["datagrams"]]
-    assert all(b - a >= .2 - 1e-5 for a, b in zip(times, times[1:]))
-    assert r["status"] == "passed" and r["allocated_total"] == r["deleted_confirmed"] == 2
-    assert r["cleanup_unconfirmed"] == 0
-    assert len({a["source_port"] for a in r["allocations"]}) == 2
-    assert len({tuple(a["relay"]) for a in r["allocations"]}) == 2
-    assert all(a["relay"][0] == "172.30.0.2" for a in r["allocations"])
-    assert r["cycles_success"] == 1 and r["echo_sent"] == r["echo_verified"] == 5
-    assert r["echo_timeout"] == r["echo_mismatch"] == 0
+    gap = 1 / r["configuration"]["rate_limit"]
+    assert all(b - a >= gap - 1e-5 for a, b in zip(times, times[1:])), "rate burst"
+    ports = [a["source_port"] for a in r["allocations"] if a["source_port"] is not None]
+    assert len(ports) == len(set(ports)), "reused client source port"
+    assert all(a["relay"] is None or a["relay"][0] == "172.30.0.2" for a in r["allocations"])
+    assert r["cleanup_unconfirmed"] == 0, "cleanup requires investigation"
+    if profile == "stop":
+        assert r["status"] == "stopped" and r["stop_reason"] == "controlled_stop"
+        assert r["cycles_cancelled"] >= 1
+    else:
+        cycles, echoes = {"smoke": (2, 6), "stable": (1, 50), "churn": (10, 50)}[profile]
+        assert r["status"] == "passed" and r["cycles_success"] == cycles
+        assert r["echo_verified"] == echoes and r["echo_mismatch"] == r["echo_timeout"] == 0
+        assert r["allocated_total"] == r["deleted_confirmed"] == cycles * 2
+        assert all(a["refreshes"] >= 1 for a in r["allocations"])
 
 
 def profile(name, output=None):
     filename = output or f"{name}.json"
-    result = command("run", "--rm", "cli", "--profile", "echo", "--output", "/reports/" + filename,
+    result = command("run", "--rm", "cli", "--profile", name, "--output", "/reports/" + filename,
                      capture=True, check=False)
     (ROOT / "reports" / filename.replace(".json", ".log")).write_text(result.stdout + result.stderr)
     print(result.stdout, end="")
-    if result.returncode != 0:
+    if result.returncode not in ((0, 130) if name == "stop" else (0,)):
         raise RuntimeError(f"CLI failed ({result.returncode}); see reports/{filename.replace('.json', '.log')}")
     check_report(ROOT / "reports" / filename, name)
 
@@ -96,7 +104,7 @@ def logs():
 
 def main():
     p = argparse.ArgumentParser(description='One-command isolated Docker launcher for source checkout AND release ZIP.')
-    p.add_argument("action", choices=["up", "smoke", "negative", "down", "logs"])
+    p.add_argument("action", choices=["up", "smoke", "stable", "churn", "stop", "negative", "experiments", "down", "logs"])
     args = p.parse_args()
     if args.action == "down":
         command("down", "--remove-orphans")
@@ -110,6 +118,14 @@ def main():
     try:
         if args.action == "negative":
             command("run", "--rm", "--entrypoint", "python", "cli", "/app/real_checks.py")
+        elif args.action == "experiments":
+            for name in ("stable", "churn"):
+                for repeat in range(1, 4):
+
+                    profile("smoke", f"warmup-{name}-{repeat}.json")
+                    profile(name, f"{name}-{repeat}.json")
+            profile("smoke", "warmup-stop.json")
+            profile("stop", "stop-1.json")
         else:
             profile(args.action)
     finally:

@@ -54,13 +54,19 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                                                 "REALM": "relaylab.local", "NONCE": b"new"}, self.key)
         self.client.transport = MockTransport(self.client, handler)
         with self.assertRaises(TurnError) as result:
-            await self.client.request(stun.Method.ALLOCATE, {"REQUESTED-TRANSPORT": 17 << 24})
+            await self.client.refresh()
         self.assertEqual(result.exception.code, 438)
         sent = self.client.transport.sent
         self.assertEqual(len(sent), 2)
         self.assertNotEqual(sent[0].transaction_id, sent[1].transaction_id)
         self.assertEqual(sent[1].attributes["NONCE"], b"new")
 
+    async def test_signed_refresh_actual_lifetime(self):
+        self.client.key, self.client.nonce = self.key, b"n"
+        self.client.transport = MockTransport(self.client, lambda req: reply(req, attrs={"LIFETIME": 73}, key=self.key))
+        await self.client.refresh()
+        self.assertEqual(self.client.lifetime, 73)
+        self.assertEqual(self.client.refreshes, 1)
 
     async def test_unsigned_438_challenge_then_signed_success(self):
         self.client.key, self.client.nonce = self.key, b"old"
@@ -70,8 +76,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                                                     "REALM": "relaylab.local", "NONCE": b"new"})
             return reply(req, attrs={"LIFETIME": 90}, key=self.key)
         self.client.transport = MockTransport(self.client, handler)
-        response = await self.client.request(stun.Method.ALLOCATE, {"REQUESTED-TRANSPORT": 17 << 24})
-        self.assertEqual(response.attributes["LIFETIME"], 90)
+        await self.client.refresh()
+        self.assertEqual(self.client.lifetime, 90)
         self.assertEqual(len(self.client.transport.sent), 2)
 
     async def test_udp_retransmit_preserves_transaction_id(self):

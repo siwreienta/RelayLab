@@ -15,11 +15,12 @@ def parser():
     p = argparse.ArgumentParser(description="RelayLab: two TURN/UDP clients in one process, isolated Docker only")
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--server", default="172.30.0.2", help="pinned coturn service/IP inside supplied Compose network")
-    p.add_argument("--profile", choices=["echo"], default="echo")
+    p.add_argument("--profile", choices=["smoke", "stable", "churn", "stop"], default="churn")
     p.add_argument("--rate", type=float, default=5, help="global outgoing datagrams/s, 0 < rate <= 20, no bursts")
     p.add_argument("--payload-size", type=int, default=256, help="64..512 payload bytes, includes lab header")
     p.add_argument("--work-seconds", type=float, default=60, help="new work deadline, <=60 s")
     p.add_argument("--echo-timeout", type=float, default=2, help="echo deadline, 0 < timeout <= 5 s")
+    p.add_argument("--cancel-after", type=float, default=3, help="stop-profile cancellation time, 0 < value <= 60 s")
     p.add_argument("--output", type=Path, default=Path("report.json"))
     p.add_argument("--commit", default=os.environ.get("RELAYLAB_COMMIT", "unversioned"))
     p.add_argument("--dry-run", action="store_true", help="validate config and target; send zero UDP packets")
@@ -29,6 +30,8 @@ def parser():
 def validate(args):
     if not 64 <= args.payload_size <= 512 or not 0 < args.echo_timeout <= 5:
         raise ValueError("payload/echo timeout outside allowed bounds")
+    if not 0 < args.cancel_after <= 60:
+        raise ValueError("cancel-after outside allowed bounds")
     if args.commit != "unversioned" and not re.fullmatch(r"[0-9a-f]{7,40}", args.commit):
         raise ValueError("commit must be a Git SHA")
     Gate(args.rate, args.work_seconds)

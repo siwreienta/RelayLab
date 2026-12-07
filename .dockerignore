@@ -1,0 +1,15 @@
+.git
+.secrets
+.runtime
+reports
+evidence
+tests
+src
+vendor
+__pycache__
+*.zip
+*.docx
+*.pdf
+.DS_Store
+.venv
+.github

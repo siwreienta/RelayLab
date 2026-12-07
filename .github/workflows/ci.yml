@@ -1,0 +1,84 @@
+name: RelayLab
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      experiments:
+        description: Run P1 x3, P2 x3 and controlled stop
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: relaylab-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELAYLAB_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.8'
+      - name: Unit tests and offline package
+        run: python tools/build.py
+      - name: Real isolated coturn smoke
+        run: python tools/lab.py smoke
+      - name: Real permission negative and echo
+        run: python tools/lab.py negative
+      - name: Manual experiment profiles
+        if: github.event_name == 'workflow_dispatch' && inputs.experiments
+        run: python tools/lab.py experiments
+      - name: Save evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relaylab-evidence-${{ github.sha }}
+          path: reports/
+          retention-days: 30
+      - name: Stop local Docker lab
+        if: always()
+        run: docker compose down --remove-orphans
+      - name: Publish distribution after required checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: RelayLab-1.0.0-${{ github.sha }}
+          path: |
+            dist/RelayLab-1.0.0.zip
+            dist/RelayLab-1.0.0.zip.sha256
+          retention-days: 90
+  downloaded-package:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.8'
+      - uses: actions/download-artifact@v4
+        with:
+          name: RelayLab-1.0.0-${{ github.sha }}
+          path: downloaded
+      - name: Verify the downloaded ZIP in a clean folder
+        run: |
+          cd downloaded
+          sha256sum -c RelayLab-1.0.0.zip.sha256
+          python -m zipfile -e RelayLab-1.0.0.zip clean
+          cd clean
+          python relaylab.pyz --help
+          python relaylab.pyz --dry-run
+          python tools/lab.py smoke
+      - name: Save downloaded-package evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downloaded-package-evidence-${{ github.sha }}
+          path: downloaded/clean/reports/
+          retention-days: 90
+      - name: Cleanup
+        if: always()
+        run: cd downloaded/clean && docker compose down --remove-orphans
